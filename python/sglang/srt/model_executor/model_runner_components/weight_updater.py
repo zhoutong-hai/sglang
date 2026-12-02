@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import torch
-
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
@@ -29,6 +28,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.weight_sync.profiling import weight_load_stage
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
     FlattenedTensorMetadata,
@@ -328,7 +328,8 @@ class WeightUpdater:
 
     def _assert_published_storage_unmoved(self: WeightUpdater) -> None:
         """Peers write weight updates straight into the addresses this rank published at startup (p2p), so a
-        weight-update session must leave every published parameter's storage where it was."""
+        weight-update session must leave every published parameter's storage where it was.
+        """
         published_weight_info = (
             self.get_model_runner().remote_instance_weight_transporter.weight_info
         )
@@ -376,6 +377,8 @@ class WeightUpdater:
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
+        *,
+        observer: Optional[Callable[[float, str], None]] = None,
     ):
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
@@ -398,34 +401,44 @@ class WeightUpdater:
             # attention-owning draft records its narrowed rank at init, so read the
             # deployment rank here, on the scheduler thread outside any draft scope.
             tp_rank = get_parallel().tp_rank
-            named_tensors = [
-                (name, _unwrap_tensor(tensor, tp_rank=tp_rank, device=infered_device))
-                for name, tensor in named_tensors
-            ]
+            with weight_load_stage(observer, "tensor_unwrap"):
+                named_tensors = [
+                    (
+                        name,
+                        _unwrap_tensor(tensor, tp_rank=tp_rank, device=infered_device),
+                    )
+                    for name, tensor in named_tensors
+                ]
 
         if load_format == "flattened_bucket":
             self._update_weights_from_flattened_bucket(
-                flattened_tensor_bucket_dict=named_tensors
+                flattened_tensor_bucket_dict=named_tensors,
+                observer=observer,
             )
-        elif load_format == "direct":
-            _model_load_weights_direct(self.get_model(), named_tensors)
-        elif load_format in self.custom_weight_loaders:
-            custom_loader = dynamic_import(load_format)
-            custom_loader(self.get_model(), named_tensors)
-        elif load_format is None:
-            self.get_model().load_weights(named_tensors)
         else:
-            raise NotImplementedError(f"Unknown load_format={load_format}")
+            with weight_load_stage(observer, "tensor_model_load"):
+                if load_format == "direct":
+                    _model_load_weights_direct(self.get_model(), named_tensors)
+                elif load_format in self.custom_weight_loaders:
+                    custom_loader = dynamic_import(load_format)
+                    custom_loader(self.get_model(), named_tensors)
+                elif load_format is None:
+                    self.get_model().load_weights(named_tensors)
+                else:
+                    raise NotImplementedError(f"Unknown load_format={load_format}")
         # Tensors deserialized from CUDA IPC handles alias storage owned by the
         # sender, who may free or reuse it as soon as this call returns. The
         # loads above only enqueue device-to-device copies, so wait for them
         # before handing control back.
-        device_module.synchronize()
+        with weight_load_stage(observer, "tensor_device_wait"):
+            device_module.synchronize()
         return True, "Success"
 
     def _update_weights_from_flattened_bucket(
         self: WeightUpdater,
         flattened_tensor_bucket_dict,
+        *,
+        observer: Optional[Callable[[float, str], None]] = None,
     ) -> None:
         """Load a flattened bucket, raising if reconstruction or loading fails."""
         flattened_tensor = flattened_tensor_bucket_dict["flattened_tensor"]
@@ -445,13 +458,15 @@ class WeightUpdater:
             converted_metadata.append(converted_meta)
 
         # Create bucket and reconstruct tensors
-        bucket = FlattenedTensorBucket(
-            flattened_tensor=flattened_tensor, metadata=converted_metadata
-        )
-        reconstructed_tensors = bucket.reconstruct_tensors()
+        with weight_load_stage(observer, "tensor_reconstruct"):
+            bucket = FlattenedTensorBucket(
+                flattened_tensor=flattened_tensor, metadata=converted_metadata
+            )
+            reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        with weight_load_stage(observer, "tensor_model_load"):
+            self.get_model().load_weights(reconstructed_tensors)
 
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""

@@ -11,7 +11,6 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import msgspec
 import torch
-
 from sglang.srt.constants import (
     GPU_MEMORY_ALL_TYPES,
     GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -53,6 +52,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils.weight_checker import overall_checksum
+from sglang.srt.weight_sync.profiling import weight_load_stage
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 logger = logging.getLogger(__name__)
@@ -74,9 +74,9 @@ def _split_lora_named_tensors(named_tensors):
         if ":" in name:
             lora_tensors.append((name, tensor))
         else:
-            assert (
-                ".lora_A." not in name and ".lora_B." not in name
-            ), f"LoRA tensor {name!r} arrived without a '{{lora_name}}:' prefix"
+            assert ".lora_A." not in name and ".lora_B." not in name, (
+                f"LoRA tensor {name!r} arrived without a '{{lora_name}}:' prefix"
+            )
             base_tensors.append((name, tensor))
     return base_tensors, lora_tensors
 
@@ -154,6 +154,13 @@ class SchedulerWeightUpdaterManager:
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def _weight_load_observer(self):
+        return (
+            self.metrics_collector.observe_weight_load_stage
+            if self.metrics_collector is not None
+            else None
+        )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -305,9 +312,9 @@ class SchedulerWeightUpdaterManager:
                 )
                 base_tensors, lora_tensors = _split_lora_named_tensors(weights)
                 if base_tensors:
-                    assert (
-                        self._session.sync_base
-                    ), "base tensors arrived in a sync_base=False weight-update session"
+                    assert self._session.sync_base, (
+                        "base tensors arrived in a sync_base=False weight-update session"
+                    )
                 self._stash_lora_tensors(lora_tensors)
             except Exception as e:
                 success, message = False, f"Failed to receive weights: {e}"
@@ -345,9 +352,10 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         with self._observe_weight_load("tensor"):
-            named_tensors = self.tp_worker.deserialize_own_rank(
-                recv_req.serialized_named_tensors
-            )
+            with weight_load_stage(self._weight_load_observer(), "tensor_deserialize"):
+                named_tensors = self.tp_worker.deserialize_own_rank(
+                    recv_req.serialized_named_tensors
+                )
             load_format = recv_req.load_format
             if load_format == "flattened_bucket":
                 # Names live inside the bucket metadata, so the LoRA split must
@@ -366,13 +374,14 @@ class SchedulerWeightUpdaterManager:
             self._stash_lora_tensors(lora_tensors, copy_tensors=True)
             success, message = True, "Success"
             if base_tensors:
-                assert (
-                    self._session.sync_base
-                ), "base tensors arrived in a sync_base=False weight-update session"
+                assert self._session.sync_base, (
+                    "base tensors arrived in a sync_base=False weight-update session"
+                )
                 for _, runner in self._select_runners(recv_req.selector):
                     success, message = runner.weight_updater.update_weights_from_tensor(
                         named_tensors=named_tensors,
                         load_format=load_format,
+                        observer=self._weight_load_observer(),
                     )
                     if not success:
                         break
@@ -470,7 +479,10 @@ class SchedulerWeightUpdaterManager:
         if self._session.sync_base:
             run_post_load = not self._session.loaded_weights
             for _, runner in self._select_runners(self._session.selector):
-                runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+                with weight_load_stage(
+                    self._weight_load_observer(), "session_post_load"
+                ):
+                    runner.weight_updater.end_weight_update(run_post_load=run_post_load)
         if recv_req.abort:
             self._lora_stash = {}
             self._lora_stash_checksums = {}
@@ -780,9 +792,9 @@ class SchedulerWeightUpdaterManager:
 
         if self.draft_worker is not None:
             draft_url = params.get("draft_url", None)
-            assert (
-                draft_url is not None
-            ), "draft_url must be provided when draft model is enabled"
+            assert draft_url is not None, (
+                "draft_url must be provided when draft model is enabled"
+            )
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
 
     def save_sharded_model(self, params):

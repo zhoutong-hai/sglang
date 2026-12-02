@@ -24,7 +24,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
 import msgspec
-
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.observability.scheduler_stage_metrics import (
@@ -48,7 +47,6 @@ from sglang.srt.utils.gauge_histogram import GaugeHistogram
 
 if TYPE_CHECKING:
     from prometheus_client import Gauge
-
     from sglang.srt.managers.schedule_batch import Req
 
 SGLANG_TEST_REQUEST_TIME_STATS = get_bool_env_var("SGLANG_TEST_REQUEST_TIME_STATS")
@@ -503,6 +501,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=[*labels.keys(), "source"],
             multiprocess_mode="mostrecent",
+        )
+        self.weight_load_stage_seconds = Histogram(
+            name="sglang:weight_load_stage_seconds",
+            documentation=(
+                "Host wall time of publication substages on this scheduler rank. "
+                "Sum/count accumulate across buckets; no additional device synchronization."
+            ),
+            labelnames=[*labels.keys(), "stage"],
+            buckets=(0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 60.0, 600.0),
         )
 
         # =================================================================
@@ -1484,6 +1491,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # won't fire — write the gauge inline at end of update_weights_from_*.
         # `source` is "disk" | "distributed" | "tensor" | "ipc".
         self.weight_load_duration_seconds.labels(**self.labels, source=source).set(
+            duration_seconds
+        )
+
+    def observe_weight_load_stage(self, duration_seconds: float, stage: str) -> None:
+        self.weight_load_stage_seconds.labels(**self.labels, stage=stage).observe(
             duration_seconds
         )
 
