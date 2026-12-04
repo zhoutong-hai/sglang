@@ -30,15 +30,19 @@ from sglang.srt.state_capturer.routed_experts_codec import (
 )
 
 
-def _host_dtype() -> torch.dtype:
+def _host_dtype(num_experts: Optional[int] = None) -> torch.dtype:
     """Narrowest dtype holding every captured id: capture records logical ids, whose
     count, unlike the physical one, never changes at runtime."""
     metadata = get_global_expert_location_metadata()
-    if metadata is None:
+    if metadata is not None:
+        num_experts = metadata.num_logical_experts
+    # Marlin does not install EPLB metadata. The text config still carries K3's
+    # global logical count; unknown model layouts retain the conservative dtype.
+    if not isinstance(num_experts, int) or num_experts <= 0:
         return torch.int32
-    if metadata.num_logical_experts <= 1 << 8:
+    if num_experts <= 1 << 8:
         return torch.uint8
-    if metadata.num_logical_experts <= 1 << 15:
+    if num_experts <= 1 << 15:
         return torch.int16  # CPU indexing has no uint16 kernels
     return torch.int32
 
@@ -117,7 +121,11 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows.
             allocate_caches=is_scheduler_io_rank(),
-            host_dtype=_host_dtype() if self.sort_rows else torch.int32,
+            host_dtype=(
+                _host_dtype(getattr(model_config.hf_text_config, "num_experts", None))
+                if self.sort_rows
+                else torch.int32
+            ),
         )
 
         # Rebuild the full token batch before routed-expert readback.
@@ -185,12 +193,10 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
 
 
 def get_global_experts_capturer() -> Optional[RoutedExpertsCapturer]:
-
     return get_resources().experts_capturer
 
 
 def set_global_experts_capturer(capturer: Optional[RoutedExpertsCapturer]):
-
     get_resources().experts_capturer = capturer
 
 

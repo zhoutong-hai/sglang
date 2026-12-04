@@ -20,6 +20,33 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
+class TestHostDtypeWithoutEplb(CustomTestCase):
+    def test_model_logical_count_narrows_without_eplb_metadata(self):
+        cases = (
+            (None, torch.int32),
+            (0, torch.int32),
+            (256, torch.uint8),
+            (257, torch.int16),
+            (896, torch.int16),
+            (32768, torch.int16),
+            (32769, torch.int32),
+        )
+        with mock.patch.object(
+            re_mod, "get_global_expert_location_metadata", return_value=None
+        ):
+            for count, expected in cases:
+                with self.subTest(count=count):
+                    self.assertEqual(re_mod._host_dtype(count), expected)
+
+    def test_installed_logical_metadata_remains_authoritative(self):
+        with mock.patch.object(
+            re_mod,
+            "get_global_expert_location_metadata",
+            return_value=SimpleNamespace(num_logical_experts=896),
+        ):
+            self.assertEqual(re_mod._host_dtype(128), torch.int16)
+
+
 class TestGetLocalSliceBackendBranch(CustomTestCase):
     T, L, K = 16, 3, 4
 
